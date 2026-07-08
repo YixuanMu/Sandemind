@@ -1,5 +1,6 @@
 from transformers import PretrainedConfig
-
+from typing import Optional
+import math
 
 class SandeMindConfig(PretrainedConfig):
     model_type = "sandemind"
@@ -74,6 +75,7 @@ class SandeMindConfig(PretrainedConfig):
 import torch
 import torch.nn as nn
 
+#RMSNorm
 class RMSNorm(nn.Module):
 
     def __init__(self,dim:int,eps:float=1e-5):
@@ -83,7 +85,85 @@ class RMSNorm(nn.Module):
         self.weight=nn.Parameter(torch.ones(dim))
 
     def _norm(self,x):
-        return torch.rsqrt(x.pow(2).mean(-1,keepdim=True)+self.eps)
+        return torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self,x):
         return self.weight*self._norm(x.float).type_as(x)
+
+#YaRN
+def precompute_freqs_cis(
+    dim: int,
+    end: int = 32 * 1024,
+    rope_base: float = 10000.0,
+    rope_scaling: Optional[dict] = None,
+):
+    freqs, attn_factor = (
+        1.0 / (
+            rope_base ** (
+                torch.arange(0, dim, 2)[: (dim // 2)].float() / dim
+            )
+        ),
+        1.0,
+    )
+
+    if rope_scaling is not None:
+        orig_max, factor, beta_fast, beta_slow = (
+            rope_scaling["original_max_position_embeddings"],
+            rope_scaling["factor"],
+            rope_scaling["beta_fast"],
+            rope_scaling["beta_slow"],
+        )
+
+
+
+        if end > orig_max:
+            def inv_dim(b):
+                return (
+                    dim * math.log(orig_max / (b * 2 * math.pi))
+                ) / (
+                    2 * math.log(rope_base)
+                )
+
+            low, high = (
+                max(math.floor(inv_dim(beta_fast)), 0),
+                min(math.ceil(inv_dim(beta_slow)), dim // 2 - 1),
+            )
+
+            ramp = torch.clamp(
+                (torch.arange(dim // 2) - low) / (high - low),
+                0,
+                1,
+            )
+        
+            freqs=freqs*(1-ramp+ramp/factor)
+        
+        t=torch.arrange(end, device=freqs.device).float()
+
+        freqs = torch.outer(t,freqs).float()
+
+        freqs_cos = (
+            torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1) * attn_factor
+        )
+        freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1) * attn_factor
+
+        return freqs_cos , freqs_sin
+
+# RoPE
+def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    # [a,b] -> [-b,a]
+    def rotate_half(x):
+        # x.shape[-1] 取最后一个维度的重点
+        # x[..., x.shape[-1] // 2 :] 取出 x 的后半部分
+        return torch.cat(
+            (-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]),
+            dim=-1,
+        )
+
+    # x_rotated = x * cos + rotate_half(x) * sin
+    q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (
+        rotate_half(q) * sin.unsqueeze(unsqueeze_dim)
+    )
+
+    k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (
+        rotate_half(k) * sin.unsqueeze(unsqueeze_dim)
+    )
